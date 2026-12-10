@@ -301,7 +301,7 @@ function parseCondition(text) {
   source = source.replace(/(?:the )?payee is new/g, () => atom('counterparty.is_new', 'eq', true));
   source = source.replace(/(?:the )?payee is confirmed (?:as )?fraud(?:ulent)?/g, () => atom('counterparty.confirmed_fraud', 'eq', true));
   source = source.replace(/(?:the )?event type is (?:a )?(transfer|mfs cash-out|card payment|bill payment|login|sim swap|password reset|device change|beneficiary add|salary credit|incoming remittance)/g, (_, v) => atom('event.type', 'eq', spokenEnum(v)));
-  source = source.replace(/(?:the )?rail is (npsb|beftn|rtgs|internal)/g, (_, v) => atom('event.rail', 'eq', v.toUpperCase()));
+  source = source.replace(     /\b(?:the )?rail is (?:(not equal to|something other than) )?(npsb|beftn|rtgs|internal)\b/g,     (_, inequality, rail) => atom('event.rail', inequality ? 'neq' : 'eq', rail.toUpperCase())   );
   source = source.replace(/(?:the )?customer(?:['’]s)? segment is (student|salaried|business|elderly|expat family|general)/g, (_, v) => atom('event.customer.segment', 'eq', spokenEnum(v)));
   source = source.replace(/(?:the )?card entry mode is (online|pos)/g, (_, v) => atom('event.entry_mode', 'eq', v.toUpperCase()));
   source = source.replace(/(?:the )?transaction is (?:at )?home/g, () => atom('txn.geo_is_home', 'eq', true));
