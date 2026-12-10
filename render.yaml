@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: night-watch-api
+    runtime: node
+    plan: free
+    buildCommand: node --version
+    startCommand: node src/server.js
+    healthCheckPath: /health
+    autoDeployTrigger: commit
