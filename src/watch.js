@@ -132,7 +132,13 @@ class Session {
     this.config = event.config;
     for (const account of event.config.accounts) this.accounts.set(account.account_id, { ...account, available: account.balance });
     const compiled = compileRuleset(event.config.rules);
-    if (!compiled.ok) return { status: 422, body: { error: 'COMPILATION_FAILED' } };
+    if (!compiled.ok) {
+      const fallback = event.config.rules.default;
+      if (isObject(fallback) && ['APPROVE', 'HOLD', 'DECLINE'].includes(fallback.decision) && typeof fallback.reason === 'string') {
+        this.ruleset = { default: fallback, rules: [] };
+      }
+      return { status: 422, body: { error: 'COMPILATION_FAILED' } };
+    }
     this.ruleset = compiled.ruleset;
     return { status: 200, body: clone(ACK) };
   }
@@ -200,7 +206,8 @@ function deferredPromise() {
 function validateEnvelope(event) {
   if (!isObject(event)) error('MALFORMED_JSON');
   for (const key of ['session_id', 'seq', 'type', 'ts', 'received_at']) if (!own(event, key) || event[key] === null) error('MISSING_FIELD');
-  if (!isString(event.session_id) || !isInt(event.seq) || event.seq < 1 || !isString(event.type) || !EVENT_TYPES.has(event.type) || !isTimestamp(event.ts) || !isTimestamp(event.received_at)) error('INVALID_FIELD');
+  if (!isString(event.session_id) || !isInt(event.seq) || event.seq < 1 || !isString(event.type) || !isTimestamp(event.ts) || !isTimestamp(event.received_at)) error('INVALID_FIELD');
+  if (!EVENT_TYPES.has(event.type)) error('UNKNOWN_TYPE');
   if (Date.parse(event.received_at) < Date.parse(event.ts)) error('INVALID_FIELD');
 }
 
@@ -247,15 +254,21 @@ function validateParty(party) { if (!isObject(party) || !isString(party.account_
 function compileRuleset(raw) {
   try {
     if (!isObject(raw) || !isObject(raw.default) || !['APPROVE', 'HOLD', 'DECLINE'].includes(raw.default.decision) || typeof raw.default.reason !== 'string' || !Array.isArray(raw.rules)) throw Error('shape');
-    const rules = raw.rules.map(rule => compileRule(rule));
-    rules.sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id));
+    const rules = raw.rules.filter(rule => rule.enabled).map(compileRule);
+    // UTF-8 byte order preserves Unicode code-point order, including non-BMP IDs.
+    rules.sort((a, b) => a.priority - b.priority || Buffer.compare(Buffer.from(a.id), Buffer.from(b.id)));
     return { ok: true, ruleset: { default: raw.default, rules } };
   } catch { return { ok: false }; }
 }
 
 function compileRule(rule) {
   if (!isObject(rule) || !isString(rule.id) || !isInt(rule.priority) || typeof rule.enabled !== 'boolean' || !isString(rule.text)) throw Error('rule');
-  const text = rule.text.normalize('NFC');
+  // Keep quoted data out of the grammar and preserve its original case and spacing.
+  const literals = [];
+  const text = rule.text.replace(/"(?:\\.|[^"\\])*"/g, quoted => {
+    const index = literals.push(JSON.parse(quoted)) - 1;
+    return '\uE000' + index + '\uE001';
+  });
   const lower = text.toLocaleLowerCase('en-US');
   const decision = /\bdecline(?: it)?\b/.test(lower) ? 'DECLINE' : /\bhold(?: it)?\b/.test(lower) ? 'HOLD' : /\bapprove(?: it)?\b/.test(lower) ? 'APPROVE' : null;
   const reason = Object.entries({ 'account takeover': 'ACCOUNT_TAKEOVER', 'mule activity': 'MULE_ACTIVITY', 'social engineering scam': 'SOCIAL_ENGINEERING_SCAM', 'card testing': 'CARD_TESTING', 'dormant reactivation': 'DORMANT_REACTIVATION', 'no fraud reason': 'NONE' }).find(([phrase]) => lower.includes(phrase))?.[1];
@@ -264,17 +277,13 @@ function compileRule(rule) {
   const decisionPosition = [...lower.matchAll(/\b(?:decline|hold|approve)(?: it)?\b/g)].map(match => match.index).sort((a, b) => a - b)[0];
   const end = decisionPosition < start ? (() => { const period = lower.indexOf('.', start); return period < 0 ? lower.length : period; })() : outcomeStart(lower, start);
   const conditionText = lower.slice(start, end).replace(/^\s*(if|when)\s+/, '').replace(/\bthen\s*$/,'').trim();
-  const condition = parseCondition(conditionText);
+  const condition = parseCondition(conditionText, literals);
   return { id: rule.id, priority: rule.priority, enabled: rule.enabled, when: condition, then: { decision, reason, freeze: /freeze the account/.test(lower) }, stop: /don['’]t check any further rules/.test(lower) };
 }
 
 function conditionStart(lower) {
-  const ifAt = lower.indexOf('if ');
-  const whenAt = lower.indexOf(' when ');
-  const comes = lower.indexOf('when three things come together:');
-  if (comes >= 0) return comes;
-  if (ifAt >= 0) return ifAt;
-  if (whenAt >= 0) return whenAt + 1;
+  const match = /\b(?:if|when)\s+/.exec(lower);
+  if (match) return match.index;
   throw Error('condition start');
 }
 function outcomeStart(lower, start) {
@@ -283,61 +292,163 @@ function outcomeStart(lower, start) {
   return Math.min(...candidates);
 }
 
-function parseCondition(text) {
-  // The official grammar has at most five levels.  This parser handles its published
-  // spoken forms, then turns every recognised comparison into a boolean expression.
-  let source = text.replace(/^three things come together:\s*/, '').replace(/^both\s+/, '');
+function parseCondition(text, literals) {
+  // Recognize comparisons first, then parse the connectors between them.
+  let source = text.replace(/^three things come together:\s*/, '');
   const atoms = [];
+  function node(condition) {
+    const id = '__ATOM_' + atoms.length + '__';
+    atoms.push(condition);
+    return id;
+  }
+  function atom(fact, op, value) { return node({ fact, op, value }); }
+  source = source.replace(/\ball of an empty list of conditions are met,?\s*which is always true\b/g, () => node({ all: [] }));
+  source = source.replace(/\b(?:any(?: one)?|at least one) of an empty list of conditions (?:is|are) met,?\s*which is (?:always false|never true)\b/g, () => node({ any: [] }));
+  source = replaceSpokenComparisons(source, literals, atom);
+  source = source.replace(/\b(?:the )?customer is aged 60 or more\b/g, () => atom('event.customer.age_band', 'eq', '60+'));
+  source = source.replace(/\b(?:the customer is elderly|elderly customers)\b/g, () => atom('event.customer.segment', 'eq', 'ELDERLY'));
+  source = source.replace(/\b(?:(?:the |this )?(?:transfer|payment|transaction) (?:is |was )?)?sent by (rtgs|npsb|beftn|internal)\b/g, (_, rail) => atom('event.rail', 'eq', rail.toUpperCase()));
   source = source.replace(/(?:the )?(?:customer['’]s|their) latest sim swap was (\d+) minutes ago or less/g, (_, n) => atom('f.mins_since_sim_swap', 'lte', +n));
   source = source.replace(/(?:the )?(?:customer['’]s|their) sim was swapped (\d+) minutes ago or less/g, (_, n) => atom('f.mins_since_sim_swap', 'lte', +n));
   source = source.replace(/(?:the customer )?has failed to log in (\d+) or more times in the (\d+) minutes before (?:this event|this one)/g, (_, n, w) => atom(`f.failed_logins_${w}m`, 'gte', +n));
-  source = source.replace(/(?:the )?amount is (?:at least|no less than) (\d+)(?: taka)?/g, (_, n) => atom('event.amount', 'gte', +n));
-  source = source.replace(/(?:the )?amount is (\d+)(?: taka)? or more/g, (_, n) => atom('event.amount', 'gte', +n));
-  source = source.replace(/(?:the )?amount is (?:at most|no more than) (\d+)(?: taka)?/g, (_, n) => atom('event.amount', 'lte', +n));
-  source = source.replace(/(?:the )?amount is more than (\d+)(?: taka)?/g, (_, n) => atom('event.amount', 'gt', +n));
-  source = source.replace(/(?:the )?amount is less than (\d+)(?: taka)?/g, (_, n) => atom('event.amount', 'lt', +n));
   source = source.replace(/(?:(?:this|the) )?account (?:has )?already (?:made|sent) (?:at least )?(\d+)(?: or more)? outgoing payments? \((?:a )?transfers?, mfs cash-outs?, card payments? or bill payments?\) in the (\d+) minutes before (?:this one|this event)/g, (_, n, w) => atom(`f.out_count_${w}m`, 'gte', +n));
   source = source.replace(/it['’]s a transfer to a payee (?:they|this customer) (?:have|has) never paid before/g, () => atom('counterparty.is_new', 'eq', true));
   source = source.replace(/(?:the )?payee is new/g, () => atom('counterparty.is_new', 'eq', true));
   source = source.replace(/(?:the )?payee is confirmed (?:as )?fraud(?:ulent)?/g, () => atom('counterparty.confirmed_fraud', 'eq', true));
   source = source.replace(/(?:the )?event type is (?:a )?(transfer|mfs cash-out|card payment|bill payment|login|sim swap|password reset|device change|beneficiary add|salary credit|incoming remittance)/g, (_, v) => atom('event.type', 'eq', spokenEnum(v)));
-  source = source.replace(     /\b(?:the )?rail is (?:(not equal to|something other than) )?(npsb|beftn|rtgs|internal)\b/g,     (_, inequality, rail) => atom('event.rail', inequality ? 'neq' : 'eq', rail.toUpperCase())   );
+  source = source.replace(/\b(?:the )?rail is (npsb|beftn|rtgs|internal)\b/g, (_, rail) => atom('event.rail', 'eq', rail.toUpperCase()));
   source = source.replace(/(?:the )?customer(?:['’]s)? segment is (student|salaried|business|elderly|expat family|general)/g, (_, v) => atom('event.customer.segment', 'eq', spokenEnum(v)));
   source = source.replace(/(?:the )?card entry mode is (online|pos)/g, (_, v) => atom('event.entry_mode', 'eq', v.toUpperCase()));
   source = source.replace(/(?:the )?transaction is (?:at )?home/g, () => atom('txn.geo_is_home', 'eq', true));
   source = source.replace(/(?:the )?transaction is not (?:at )?home/g, () => atom('txn.geo_is_home', 'eq', false));
-  source = source.replace(/(?:the )?memo contains any of these,? ignoring case:\s*\[([^\]]*)\]/g, (_, list) => atom('event.memo', 'contains_any', parseList(list)));
-  source = source.replace(/(?:the )?memo is missing or null/g, () => atom('event.memo', 'is_missing', null));
-  if (!atoms.length || /[a-z]{3,}/.test(source.replace(/__ATOM_\d+__/g, '').replace(/\b(and|or|either|all|of|these|things|one|any|the|a|an|is|are|to|in|before|this|that|those|both|together|at|least|more|than|less|than|or|less|on|top)\b/g, '').replace(/[\s,.:;()]/g, ''))) throw Error(`condition: ${text}`);
-  const expr = source.replace(/\beither\s+(__ATOM_\d+__)\s+or\s+(__ATOM_\d+__)/g, '($1 or $2)')
-    .replace(/,\s*and\s+/g, ' and ').replace(/,\s*/g, ' and ').replace(/[;:]/g, ' ').replace(/\bon top of both of those\b/g, '').replace(/\beither\b/g, '')
-    .replace(/\ball of these\b/g, '').replace(/\bany one of these\b/g, '').replace(/\bthree things\b/g, '').replace(/\s+(?:and|or)\s*$/, '').trim();
-  return booleanExpression(expr, atoms);
-  function atom(fact, op, value) { const id = `__ATOM_${atoms.length}__`; atoms.push({ fact, op, value }); return id; }
+  return booleanExpression(source, atoms);
 }
 
-function booleanExpression(expr, atoms) {
-  let tokens = expr.match(/__ATOM_\d+__|\band\b|\bor\b|\bnot\b|[()]/g) || [];
-  if (!tokens.some(t => t.startsWith('__ATOM_'))) throw Error('no atoms');
-  // Shunting-yard gives AND tighter binding than OR; official phrases use explicit grouping.
-  const out = [], ops = [], prec = { or: 1, and: 2, not: 3 };
-  for (const token of tokens) {
-    if (token.startsWith('__ATOM_')) out.push(token);
-    else if (token === '(') ops.push(token);
-    else if (token === ')') { while (ops.length && ops.at(-1) !== '(') out.push(ops.pop()); if (ops.pop() !== '(') throw Error('paren'); }
-    else { while (ops.length && ops.at(-1) !== '(' && prec[ops.at(-1)] >= prec[token]) out.push(ops.pop()); ops.push(token); }
-  }
-  while (ops.length) { const op = ops.pop(); if (op === '(') throw Error('paren'); out.push(op); }
-  const stack = [];
-  for (const token of out) {
-    if (token.startsWith('__ATOM_')) stack.push(atoms[Number(token.match(/\d+/)[0])]);
-    else if (token === 'not') { const a = stack.pop(); stack.push({ not: a }); }
-    else { const b = stack.pop(), a = stack.pop(); if (!a || !b) throw Error('operator'); const key = token === 'and' ? 'all' : 'any'; stack.push({ [key]: [a, b] }); }
-  }
-  if (stack.length !== 1) throw Error('expression');
-  return stack[0];
+const spokenFields = new Map(Object.entries({
+  'rail': 'event.rail', 'transfer rail': 'event.rail', 'event type': 'event.type',
+  'amount': 'event.amount', 'memo': 'event.memo', 'card entry mode': 'event.entry_mode',
+  'customer segment': 'event.customer.segment', "customer's segment": 'event.customer.segment',
+  'age band': 'event.customer.age_band', "customer's age band": 'event.customer.age_band',
+  'merchant country': 'event.merchant.country', "merchant's country": 'event.merchant.country',
+  'merchant category': 'event.merchant.category', "merchant's category": 'event.merchant.category',
+  'biller category': 'event.biller_category', "payee's bank": 'event.counterparty.bank',
+  "payee's name": 'event.counterparty.name', 'available balance': 'account.balance',
+  'available account balance': 'account.balance', 'account balance': 'account.balance',
+  'hour in dhaka': 'txn.hour', 'dhaka hour': 'txn.hour',
+  'whether the payee is new': 'counterparty.is_new'
+}));
+const fieldPattern = '(?:the )?(' + [...spokenFields.keys()].sort((a, b) => b.length - a.length).join('|') + ')';
+const quotedValue = '\\uE000\\d+\\uE001';
+const numberValue = '-?\\d+(?: taka| minutes)?';
+const enumValue = '(?:npsb|beftn|rtgs|internal|mfs cash-out|card payment|bill payment|transfer|login|sim swap|password reset|device change|beneficiary add|salary credit|incoming remittance|student|salaried|business|elderly|expat family|general|online|pos|fraud|legit)\\b';
+const scalarPattern = '(?:(?:the string )?' + quotedValue + '|(?:the number )?' + numberValue + '|true\\b|false\\b|null\\b|' + enumValue + ')';
+const listSeparator = '(?:\\s*,\\s*(?:(?:and|or)\\s+)?|\\s+(?:and|or)\\s+)';
+const listValues = scalarPattern + '(?:' + listSeparator + scalarPattern + ')*';
+const listPattern = '(?:\\[\\s*(?:' + listValues + ')?\\s*\\]|' + listValues + ')';
+const membershipPattern = new RegExp('\\b' + fieldPattern + '\\s+is (one|none) of (?:these(?: values)?\\s*:\\s*|the following(?: values)?\\s*:\\s*)?(' + listPattern + ')', 'g');
+const emptyListPattern = new RegExp('\\b' + fieldPattern + '\\s+is (one|none) of an empty list of values(?:,? which is (?:always true|always false|never true))?', 'g');
+const containsPattern = new RegExp('\\b' + fieldPattern + '\\s+contains any of these,? ignoring case:\\s*(' + listPattern + ')', 'g');
+const comparisonOps = new Map(Object.entries({
+  'is not equal to': 'neq', 'is something other than': 'neq', 'is equal to': 'eq', 'equals': 'eq',
+  'is at least': 'gte', 'is no less than': 'gte', 'is no more than': 'lte', 'is at most': 'lte',
+  'is more than': 'gt', 'is less than': 'lt'
+}));
+const scalarComparison = new RegExp('\\b' + fieldPattern + '\\s+(' + [...comparisonOps.keys()].join('|') + ')\\s+(' + scalarPattern + ')', 'g');
+const valueWithBoundary = new RegExp('\\b' + fieldPattern + '\\s+is (' + numberValue + ') or (more|less)\\b', 'g');
+const quotedEquality = new RegExp('\\b' + fieldPattern + '\\s+is (' + quotedValue + ')', 'g');
+const missingComparison = new RegExp('\\b' + fieldPattern + '\\s+is missing or null\\b', 'g');
+
+function spokenValue(token, literals) {
+  const quote = /\uE000(\d+)\uE001/.exec(token);
+  if (quote) return literals[Number(quote[1])];
+  if (token === 'true' || token === 'false') return token === 'true';
+  if (token === 'null') return null;
+  if (/^(?:the number )?-?\d/.test(token)) return Number(token.match(/-?\d+/)[0]);
+  return spokenEnum(token);
 }
-function parseList(raw) { return raw.split(',').map(s => s.trim().replace(/^"|"$/g, '')).filter(Boolean); }
+
+function replaceSpokenComparisons(source, literals, atom) {
+  function list(raw) {
+    return [...raw.matchAll(new RegExp(scalarPattern, 'g'))].map(match => spokenValue(match[0], literals));
+  }
+  function membership(field, kind, values) {
+    return atom(spokenFields.get(field), kind === 'one' ? 'in' : 'not_in', values);
+  }
+  return source.replace(/’/g, "'")
+    .replace(emptyListPattern, (_, field, kind) => membership(field, kind, []))
+    .replace(membershipPattern, (_, field, kind, values) => membership(field, kind, list(values)))
+    .replace(containsPattern, (_, field, values) => atom(spokenFields.get(field), 'contains_any', list(values)))
+    .replace(missingComparison, (_, field) => atom(spokenFields.get(field), 'is_missing', null))
+    .replace(scalarComparison, (_, field, op, val) => atom(spokenFields.get(field), comparisonOps.get(op), spokenValue(val, literals)))
+    .replace(valueWithBoundary, (_, field, val, bound) => atom(spokenFields.get(field), bound === 'more' ? 'gte' : 'lte', spokenValue(val, literals)))
+    .replace(quotedEquality, (_, field, val) => atom(spokenFields.get(field), 'eq', spokenValue(val, literals)));
+}
+
+function booleanExpression(source, atoms) {
+  const expression = source
+    .replace(/\bon top of both of those\b/g, '')
+    .replace(/\bit is not the case that\b/g, 'not')
+    .replace(/\ball of (?:these|the following)(?: conditions)?\s*:?\s*/g, ' all ')
+    .replace(/\bany (?:one )?of (?:these|the following)(?: conditions)?\s*:?\s*/g, ' any ')
+    .replace(/[,\s.;:]+$/, '');
+  // Retain unknown words so an incomplete translation cannot silently match.
+  const tokens = expression.match(/__ATOM_\d+__|[(),;]|\S+?(?=[\s(),;]|$)/g) || [];
+  let pos = 0;
+  function take(token) {
+    if (tokens[pos] !== token) return false;
+    pos++;
+    return true;
+  }
+  function join() {
+    const comma = take(',') || take(';');
+    if (take('and')) return 'and';
+    if (take('or')) return 'or';
+    return comma ? ',' : null;
+  }
+  function operand() {
+    if (take('not')) return { not: operand() };
+    if (take('(')) {
+      const condition = expressionWithPrecedence(1);
+      if (!take(')')) throw Error('unclosed condition');
+      return condition;
+    }
+    const group = tokens[pos];
+    if (['both', 'either', 'all', 'any'].includes(group)) {
+      pos++;
+      const isAll = group === 'both' || group === 'all';
+      const required = isAll ? 'and' : 'or';
+      const binary = group === 'both' || group === 'either';
+      const children = [operand()];
+      while (pos < tokens.length) {
+        const before = pos;
+        const operator = join();
+        if (operator !== required && operator !== ',') { pos = before; break; }
+        children.push(operand());
+        if (binary) break;
+      }
+      if (binary && children.length !== 2) throw Error('incomplete condition group');
+      return isAll ? { all: children } : { any: children };
+    }
+    const token = tokens[pos++];
+    if (!/^__ATOM_\d+__$/.test(token)) throw Error('unrecognized condition');
+    return atoms[Number(token.slice(7, -2))];
+  }
+  function expressionWithPrecedence(minimum) {
+    let left = operand();
+    while (pos < tokens.length) {
+      const before = pos;
+      const operator = join();
+      const precedence = operator === 'or' ? 1 : 2;
+      if (!operator || precedence < minimum) { pos = before; break; }
+      const right = expressionWithPrecedence(precedence + 1);
+      left = operator === 'or' ? { any: [left, right] } : { all: [left, right] };
+    }
+    return left;
+  }
+  const result = expressionWithPrecedence(1);
+  if (pos !== tokens.length) throw Error('unexpected condition text');
+  return result;
+}
 function spokenEnum(value) { return ({ 'mfs cash-out': 'MFS_CASHOUT', 'card payment': 'CARD_TXN', 'bill payment': 'BILL_PAY', login: 'LOGIN', 'sim swap': 'SIM_SWAP', 'password reset': 'PASSWORD_RESET', 'device change': 'DEVICE_CHANGE', 'beneficiary add': 'BENEFICIARY_ADD', transfer: 'TRANSFER', 'salary credit': 'SALARY_CREDIT', 'incoming remittance': 'REMITTANCE_IN', 'expat family': 'EXPAT_FAMILY' })[value] || value.toUpperCase(); }
 
 function evaluateRules(ruleset, event, session) {
@@ -368,7 +479,7 @@ function matches(condition, facts) {
   if (condition.op === 'eq') return typeof fact === typeof value && fact === value;
   if (condition.op === 'neq') return typeof fact === typeof value && fact !== value;
   if (condition.op === 'in') return Array.isArray(value) && value.some(v => typeof fact === typeof v && fact === v);
-  if (condition.op === 'not_in') return Array.isArray(value) && value.every(v => typeof fact === typeof v && fact !== v);
+  if (condition.op === 'not_in') return Array.isArray(value) && !value.includes(fact);
   if (condition.op === 'contains_any') return typeof fact === 'string' && Array.isArray(value) && value.some(v => fact.normalize('NFC').toLocaleLowerCase().includes(String(v).normalize('NFC').toLocaleLowerCase()));
   if (typeof fact !== 'number' || typeof value !== 'number') return false;
   return ({ gt: fact > value, gte: fact >= value, lt: fact < value, lte: fact <= value })[condition.op] || false;
